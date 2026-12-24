@@ -27,7 +27,9 @@ from sglang.srt.layers.cp.interleave import (
     InterleaveContextParallelMetadata,
     InterleaveCPStrategy,
 )
+from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, unwrap_write_loc
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -936,6 +938,74 @@ class TestLoopMxfp8Experts(CustomTestCase):
 
 
 class TestLoopMixedPrecisionSlots(CustomTestCase):
+    def test_mxfp4_lists_construct_weights_for_physical_and_alias_slots(self):
+        """Loop aliases and coda slots retain their physical FP8/BF16 policy."""
+        layout = make_layout()
+        loop_layer = PRELUDE
+        first_coda = PRELUDE + LOOP
+        fp8_layers = [
+            f"model.language_model.layers.{loop_layer}.self_attn.q_a_proj",
+            f"model.language_model.layers.{loop_layer}.self_attn.kv_a_proj_with_mqa",
+            f"model.language_model.layers.{first_coda}.self_attn.q_b_proj",
+            f"model.language_model.layers.{PHYSICAL}.self_attn.q_b_proj",
+        ]
+        ignored_layers = [
+            f"model.language_model.layers.{loop_layer}.self_attn.indexer.weights_proj",
+            f"model.language_model.layers.{first_coda + 1}",
+        ]
+        original = Mxfp4Config(
+            ignored_layers=ignored_layers,
+            is_checkpoint_mxfp4_serialized=True,
+            fp8_channelwise_layers=fp8_layers,
+            packed_modules_mapping=GlmLoopForConditionalGeneration.packed_modules_mapping,
+        )
+        quant_config = expand_glm_loop_quantization(original, layout)
+        cases = [
+            (
+                f"model.layers.{slot}.self_attn.fused_qkv_a_proj_with_mqa",
+                torch.float8_e4m3fn,
+            )
+            for slot in (loop_layer, loop_layer + LOOP)
+        ]
+        cases += [
+            (
+                f"model.layers.{slot}.self_attn.indexer.weights_proj",
+                torch.bfloat16,
+            )
+            for slot in (loop_layer, loop_layer + LOOP)
+        ]
+        cases += [
+            (
+                f"model.layers.{first_coda + LOOP}.self_attn.q_b_proj",
+                torch.float8_e4m3fn,
+            ),
+            (
+                f"model.layers.{first_coda + 1 + LOOP}.self_attn.q_b_proj",
+                torch.bfloat16,
+            ),
+        ]
+        for prefix, dtype in cases:
+            with self.subTest(prefix=prefix):
+                layer = ReplicatedLinear(
+                    32,
+                    64,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=quant_config,
+                    prefix=prefix,
+                )
+                self.assertEqual(layer.weight.dtype, dtype)
+                self.assertEqual(tuple(layer.weight.shape), (64, 32))
+        self.assertFalse(
+            any(
+                name.startswith(f"model.layers.{layout.effective_layers}.")
+                for name in quant_config.fp8_channelwise_layers
+            )
+        )
+        self.assertEqual(original.fp8_channelwise_layers, fp8_layers)
+        self.assertEqual(original.ignored_layers, ignored_layers)
+        self.assertIsNot(quant_config, original)
+
     def test_each_slot_takes_its_physical_layers_quantization_once(self):
         """Every slot quantizes and is excluded like its physical layer, whether the
         ModelOpt per-layer map comes from config.json or hf_quant_config.json;

@@ -50,6 +50,7 @@ from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.models.glm5_next import (
     Glm5NextDecoderLayer,
@@ -115,7 +116,7 @@ _WHOLE_LAYER_RE = re.compile(r"^model\.layers\.(\d+)$")
 
 
 def expand_glm_loop_quantization(quant_config, layout: GlmLoopLayout):
-    if not isinstance(quant_config, ModelOptMixedPrecisionConfig):
+    if not isinstance(quant_config, (ModelOptMixedPrecisionConfig, Mxfp4Config)):
         return quant_config
     destinations = {}
     for destination, source in layout.alias_pairs:
@@ -140,6 +141,16 @@ def expand_glm_loop_quantization(quant_config, layout: GlmLoopLayout):
                     yield f"model.layers.{destination}.{match.group(2)}", value
 
     quant_config = copy.copy(quant_config)
+    if isinstance(quant_config, Mxfp4Config):
+        for field in ("ignored_layers", "fp8_channelwise_layers"):
+            names = getattr(quant_config, field)
+            if names is not None:
+                setattr(
+                    quant_config,
+                    field,
+                    list(dict(expanded((name, None) for name in names))),
+                )
+        return quant_config
     quant_config.quantized_layers = dict(
         expanded(quant_config.quantized_layers.items())
     )
