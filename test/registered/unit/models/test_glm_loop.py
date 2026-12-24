@@ -1649,6 +1649,31 @@ class TestLoopWindowSlots(CustomTestCase):
 
 
 class TestLoopDraftWeights(CustomTestCase):
+    def test_draft_mapper_keeps_the_checkpoint_head_exclusion(self):
+        config = make_config()
+        physical = make_layout().physical_layers
+        mapper = GlmLoopForConditionalGenerationNextN.get_hf_to_sglang_mapper(config)
+        checkpoint = [
+            "lm_head",
+            "lm_head.weight",
+            f"model.language_model.layers.{physical}.self_attn.q_a_proj",
+            f"model.layers.{physical}.eh_proj",
+            "model.shared_head.head",
+            "model.shared_head.head.weight",
+        ]
+        expected = [
+            "model.shared_head.head",
+            "model.shared_head.head.weight",
+            "model.decoder.self_attn.q_a_proj",
+            "model.eh_proj",
+            "model.shared_head.head",
+            "model.shared_head.head.weight",
+        ]
+        self.assertEqual(mapper.apply_list(checkpoint), expected)
+        self.assertEqual(mapper.apply_list(expected), expected)
+        target = Glm5NextForConditionalGeneration.hf_to_sglang_mapper
+        self.assertEqual(target.apply_list(["lm_head"]), ["lm_head"])
+
     def test_draft_loader_fuses_the_query_and_kv_down_projections(self):
         """The draft's fused q_a/kv_a projection is filled only when the shared
         GLM-5-Next loader runs with that fusion on. Without it the projection
