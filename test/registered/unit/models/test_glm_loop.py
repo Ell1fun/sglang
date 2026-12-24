@@ -938,6 +938,64 @@ class TestLoopMxfp8Experts(CustomTestCase):
 
 
 class TestLoopMixedPrecisionSlots(CustomTestCase):
+    def test_mxfp4_vision_qkv_names_select_checkpoint_precision(self):
+        ignored = [
+            "model.visual.blocks.0.attn.qkv",
+            "model.visual.blocks.1.attn.qkv_proj",
+        ]
+        fp8 = [
+            "model.visual.blocks.2.attn.qkv",
+            "model.visual.blocks.3.attn.qkv_proj",
+        ]
+        original = Mxfp4Config(
+            ignored_layers=ignored,
+            is_checkpoint_mxfp4_serialized=True,
+            fp8_channelwise_layers=fp8,
+        )
+        expanded = expand_glm_loop_quantization(original, make_layout())
+        for block in range(4):
+            with self.subTest(block=block):
+                layer = ReplicatedLinear(
+                    32,
+                    64,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=expanded,
+                    prefix=f"visual.blocks.{block}.attn.qkv_proj",
+                )
+                self.assertEqual(
+                    layer.weight.dtype,
+                    torch.bfloat16 if block < 2 else torch.float8_e4m3fn,
+                )
+        self.assertEqual(original.ignored_layers, ignored)
+        self.assertEqual(original.fp8_channelwise_layers, fp8)
+        again = expand_glm_loop_quantization(expanded, make_layout())
+        self.assertEqual(again.ignored_layers, expanded.ignored_layers)
+        self.assertEqual(again.fp8_channelwise_layers, expanded.fp8_channelwise_layers)
+
+    def test_modelopt_vision_qkv_mapping_is_idempotent(self):
+        names = [
+            "model.visual.blocks.0.attn.qkv",
+            "model.visual.blocks.1.attn.qkv_proj",
+        ]
+        original = ModelOptMixedPrecisionConfig.from_config(
+            {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    name: {"quant_algo": "FP8_PB_WO"} for name in names
+                },
+                "ignore": [name + ".*" for name in names],
+            }
+        )
+        expanded = expand_glm_loop_quantization(original, make_layout())
+        expected = [f"visual.blocks.{block}.attn.qkv_proj" for block in range(2)]
+        self.assertEqual(list(expanded.quantized_layers), expected)
+        self.assertEqual(expanded.exclude_modules, [name + ".*" for name in expected])
+        again = expand_glm_loop_quantization(expanded, make_layout())
+        self.assertEqual(again.quantized_layers, expanded.quantized_layers)
+        self.assertEqual(again.exclude_modules, expanded.exclude_modules)
+        self.assertEqual(list(original.quantized_layers), names)
+
     def test_mxfp4_lists_construct_weights_for_physical_and_alias_slots(self):
         """Loop aliases and coda slots retain their physical FP8/BF16 policy."""
         layout = make_layout()

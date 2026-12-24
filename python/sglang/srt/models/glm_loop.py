@@ -134,6 +134,12 @@ def expand_glm_loop_quantization(quant_config, layout: GlmLoopLayout):
             name = remap_glm_loop_weight_name(name, layout)
             if name is None:
                 continue
+            if name.startswith("visual."):
+                # Match the vision QKV rename in the GLM weight loader.
+                if name.endswith(".attn.qkv"):
+                    name += "_proj"
+                else:
+                    name = name.replace(".attn.qkv.", ".attn.qkv_proj.")
             yield name, value
             match = LAYER_NAME_RE.match(name)
             if match is not None:
